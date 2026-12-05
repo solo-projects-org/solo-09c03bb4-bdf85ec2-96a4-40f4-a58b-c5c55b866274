@@ -91,48 +91,61 @@ def get_version(
 # ---------------- 试算 ----------------
 
 @app.post("/trials", response_model=TrialOut, status_code=201)
-def post_trial(
-    payload: TrialIn, conn: sqlite3.Connection = Depends(conn_dep)
-) -> TrialOut:
-    base = db.get_current_map(conn, "base")
-    target = db.get_current_map(conn, "target")
+def post_trial(payload: TrialIn) -> TrialOut:
+    # 快照读取：独立短连接，在同一事务内取齐两张当前图后立即释放。
+    # 大批试算的重算阶段不持有任何 DB 连接/事务，因此不会阻塞并发的换报
+    # 写请求；两图取自同一已提交快照，杜绝半新半旧的组合。
+    with db.get_conn() as snapshot_conn:
+        base = db.get_current_map(snapshot_conn, "base")
+        target = db.get_current_map(snapshot_conn, "target")
+
     if base is None or target is None:
         missing = "base" if base is None else "target"
         raise HTTPException(
             status_code=409, detail=f"缺少图件，无法试算：尚未上报 {missing} 图"
         )
 
+    base_version = base["version"]
+    target_version = target["version"]
     base_grid = Grid(base["width"], base["height"], tuple(base["cells"]))
     target_grid = Grid(target["width"], target["height"], tuple(target["cells"]))
     offsets = [(o.dx, o.dy) for o in payload.offsets]
 
+    # 重算可能较慢（上万偏移），此时没有占用连接；换报请求可以照常提交。
     result = run_trial(base_grid, target_grid, offsets)
 
-    trial_id = db.insert_trial(
-        conn,
-        base_version=base["version"],
-        target_version=target["version"],
-        offsets_requested=offsets,
-        remaining=list(result.remaining),
-        excluded=list(result.excluded),
-        width=base["width"],
-        height=base["height"],
-        filled_cells=list(result.filled_cells),
-        filled_count=result.filled_count,
-    )
-    db.commit_request(conn)
+    # 保存：另一个独立短连接。插入失败时 get_conn 回滚并关闭，
+    # trials 表不会留下半截记录；端点显式返回 500。
+    try:
+        with db.get_conn() as save_conn:
+            trial_id = db.insert_trial(
+                save_conn,
+                base_version=base_version,
+                target_version=target_version,
+                offsets_requested=offsets,
+                remaining=list(result.remaining),
+                excluded=list(result.excluded),
+                width=base_grid.width,
+                height=base_grid.height,
+                filled_cells=list(result.filled_cells),
+                filled_count=result.filled_count,
+            )
+    except sqlite3.Error as exc:
+        raise HTTPException(
+            status_code=500, detail=f"试算结果保存失败，未留下记录：{exc}"
+        )
 
     return TrialOut(
         trial_id=trial_id,
-        base_version=base["version"],
-        target_version=target["version"],
+        base_version=base_version,
+        target_version=target_version,
         remaining_offsets=[Offset(dx=dx, dy=dy) for dx, dy in result.remaining],
         excluded_offsets=[
             ExcludedOffset(dx=dx, dy=dy, conflict_count=cnt)
             for dx, dy, cnt in result.excluded
         ],
-        width=base["width"],
-        height=base["height"],
+        width=base_grid.width,
+        height=base_grid.height,
         filled_cells=list(result.filled_cells),
         filled_count=result.filled_count,
     )

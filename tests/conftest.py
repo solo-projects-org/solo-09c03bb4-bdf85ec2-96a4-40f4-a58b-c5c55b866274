@@ -21,18 +21,25 @@ def client():
     db_path = os.path.join(_TMP, f"t-{next(_SEQ)}.db")
     init_db(db_path)
 
+    # post_trial 内部用独立短连接（db.get_conn），需要让它们同样指向本用例库
+    from app import database as db_module
+    db_module.set_db_path_override(db_path)
+
     def _override():
         with connection_scope(db_path) as conn:
             yield conn
 
     app.dependency_overrides[conn_dep] = _override
-    with TestClient(app) as c:
-        yield c
-    app.dependency_overrides.clear()
     try:
-        os.remove(db_path)
-    except OSError:
-        pass
+        with TestClient(app) as c:
+            yield c
+    finally:
+        app.dependency_overrides.clear()
+        db_module.set_db_path_override(None)
+        try:
+            os.remove(db_path)
+        except OSError:
+            pass
 
 
 @pytest.fixture()

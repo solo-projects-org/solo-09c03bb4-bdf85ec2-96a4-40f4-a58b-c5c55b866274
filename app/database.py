@@ -19,10 +19,24 @@ from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 DEFAULT_DB_PATH = os.path.join("data", "marine.db")
 
+# 测试钩子：显式指定数据库路径，优先级高于环境变量。
+# 生产代码不设置它，行为与仅读 MARINE_DB_PATH 时完全一致。
+_DB_PATH_OVERRIDE: Optional[str] = None
+
+
+def set_db_path_override(db_path: Optional[str]) -> None:
+    """设置/清除数据库路径覆盖（仅供测试夹具使用）。"""
+    global _DB_PATH_OVERRIDE
+    _DB_PATH_OVERRIDE = db_path
+
 
 def _db_path(db_path: Optional[str]) -> str:
     # 连接时再读环境变量，避免 import 时机早于环境变量设置而取到旧默认值。
-    return db_path or os.environ.get("MARINE_DB_PATH", DEFAULT_DB_PATH)
+    if db_path is not None:
+        return db_path
+    if _DB_PATH_OVERRIDE is not None:
+        return _DB_PATH_OVERRIDE
+    return os.environ.get("MARINE_DB_PATH", DEFAULT_DB_PATH)
 
 
 def _utcnow() -> str:
